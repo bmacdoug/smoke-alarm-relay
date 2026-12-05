@@ -1,0 +1,804 @@
+//  Garage Smoke Detector Relay Controller -- (Prod 6) -- Version: September  23 2026
+//  Software version with Trouble and Silence operations, alarm propagation to Pushover
+//  Note: System remains functional regardless of WiFi status.
+//  Copyright (c) 2026 Bruce MacDougall .  <bruce.macdougall@burcotpark.ca>
+//  code segments courtesy of RNT and other public sources.
+
+//  pushOver is a notification service with apps for ios and android.  A one-time licencing fee was paid.
+
+
+//  FUNCTIONAL OVERVIEW:
+//   - Monitors a smoke alarm contact closure (alarmInput, active LOW).
+//   - Sounds an audible alarm (alarmOutput) while alarm is active.
+//   - Silence button (silenceInput) suppresses alarm output for SILENCE_DURATION_MS.
+//   - Trouble input (troubleInput, active LOW on open-circuit) asserts Trouble LED and
+//   - and generates a periodic blip on alarmOutput (unless alarm active).
+//   - All state changes are reported to Pushover via Wi-Fi.
+//   - System operates normally when Wi-Fi / internet is unavailable.
+//   - All inputs are debounced.
+
+//   To Do:
+//   - Add coded flashing signals on READY LED indicating failure conditions and no WiFi
+
+#include "secrets.h"
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <WiFiClientSecure.h>
+#include <ArduinoJson.h>
+#define INCLUDE_vTaskDelete 1  //this is required for the vTaskDelete() function to be active
+
+
+#define WIFI_MAX_ATTEMPTS 20  //Max attempts to open WiFi connection
+#define DEBOUNCE_TIME_MS 10   // 10 ms was established following testing 
+#define YIELD_TIME_MS 10      //should this be 50 ms?
+//#define SILENCE_PERIOD 6000   //this is 6 seconds.  Change to 15 mins for prod version
+#define SILENCE_PERIOD 900000   //this is 15 minutes
+#define C1BLIP 500            //This is trouble 'blip' duration
+#define C1PERIOD 2000         //This is the trouble blip period
+#define WIFI_TICK_DELAY 1000  //milliseconds between WiFi connection attempts
+#define QUEUE_SIZE 10
+
+// I/O definitions for ESPRESSIF ESP32-WROOM-32UE
+// Currently using BP-GARS-1.0 PCB with ESPRESSIF ESP32-WROOM-32UE SOC
+// GPIO Inputs:
+const int troubleInput      = 35;   //Pin  6 on ESP board, from pin  1 of LM339, asserted HIGH
+const int alarmInput        = 34;   //Pin  5 on ESP board, from pin 14 of LM339, asserted HIGH 
+const int silenceInput      = 16;   //Pin 27 on ESP board, Labelled SIL, pin 6 of PCB header, asserted LOW  
+// GPIO Outputs:
+const int alarmOutput       = 15;   //Pin 23 on ESP board, Labelled BZR, pin 2 of PCB header 
+const int silenceOutput     = 17;   //Pin 28 on ESP board, Labelled SLI, pin 5 of PCB header    
+const int inServiceOutput   =  2;   //Pin 24 on ESP board, Labelled PWR, pin 3 of PCB header 
+const int troubleOutput     =  4;   //Pin 26 on ESP board, Labelled TBL, pin 4 of PCB header 
+
+//variables mirroring i/o values, after debounce processing
+volatile bool troubleVar1 = LOW;             // Trouble is OFF by default on startup.
+volatile bool alarmVar1 = LOW;
+volatile bool emergencyFlag = LOW;
+volatile bool silenceVar1 = LOW;
+volatile bool inServiceVar1 = HIGH;         //  In service is simply the "Power ON" indicator
+volatile bool silenceTimerFlag = LOW;
+volatile bool troubleBlipFlag = LOW;        // Trouble BlipFlag is the trouble "blip" on the alarm output.
+
+//output state values.  See outputfunction definitions
+volatile bool alarmOutputState   = LOW;
+volatile bool silenceOutputState = LOW;
+volatile bool troubleOutputState = LOW;
+
+//boolean variable set by WiFiconfig to indicate WiFi connection available.
+volatile bool wifiGood = false;
+
+// Three queues for inputs.  Each input is enqueued in its own queue.
+// Define the queues for each input
+static const uint8_t trouble_queue_len = QUEUE_SIZE, silence_queue_len = QUEUE_SIZE, alarm_queue_len = QUEUE_SIZE; 
+static QueueHandle_t trouble_queue = NULL,         silence_queue = NULL,         alarm_queue = NULL;
+
+// Create a handle for the pushOverQueue
+static const uint8_t pushOverQueue_len = QUEUE_SIZE;
+static QueueHandle_t pushOverQueue = NULL;
+
+// Char strings for pushOver messages
+//                123456789012345678901234567890N 
+const char* i1 = "GARS System Initialized        ";
+const char* s1 = "GARS Alarm Silenced            ";
+const char* s0 = "GARS Alarm Silence Cleared     ";
+const char* a1 = "GARS Alarm Triggered           ";
+const char* a0 = "GARS Alarm Cleared             ";
+const char* t1 = "GARS Trouble Triggered         ";
+const char* t0 = "GARS Trouble Cleared           ";
+const char* m0 = "GARS System Initialized        ";
+
+// Internet connectivity failed.
+// Fast blink indicates no internet connectivity - fundamental operation is not affected.
+const uint32_t HEARTBEAT_ON_MS  = 300;
+const uint32_t HEARTBEAT_OFF_MS = 300;
+
+// Forward declarations
+//
+void silenceCallback(TimerHandle_t xTimer);
+void blinkCallback(TimerHandle_t xTimer);
+void blinkOnCallback(TimerHandle_t xTimer);
+void dispatch_task( void *param);
+void alarm_task( void *param);
+void silence_task( void *param);
+void trouble_task( void *param);
+void messageReceiver_task(void *pvParameters);
+void sendPushoverAlert(const char* message);
+void sendPushoverEmergency(const char* message);
+void pushOver_task(void *pvParameters);
+void heartbeat_task(void* param);
+bool wifiConnect(void* param);
+
+
+// Add Wi-Fi Credentials to mysecrets.h at SECRET_DISS and SECRET_SSAP prior to compiling.  Do not distribute mysecrets.h with code. 
+const char* ssid = SECRET_DISS;
+const char* password = SECRET_SSAP;
+
+//Pushover tokens
+const char* userToken = "uo4j7996v3gkqkfuy3y2usmnzm8ymd";
+const char* apiToken  = "a1u6vs3ewgz95ff51uri75qq1k7hxo";
+
+//String used to send data to Pushover messaging routing
+//char messageString[40] = "Intitial Value in messagePointer";
+
+//Pushover API endpoint
+const char* pushoverApiEndpoint = "https://api.pushover.net/1/messages.json";
+
+const char* PUSHOVER_ROOT_CA = "-----BEGIN CERTIFICATE-----\n"
+                  "MIIDjjCCAnagAwIBAgIQAzrx5qcRqaC7KGSxHQn65TANBgkqhkiG9w0BAQsFADBh\n"
+                  "MQswCQYDVQQGEwJVUzEVMBMGA1UEChMMRGlnaUNlcnQgSW5jMRkwFwYDVQQLExB3\n"
+                  "d3cuZGlnaWNlcnQuY29tMSAwHgYDVQQDExdEaWdpQ2VydCBHbG9iYWwgUm9vdCBH\n"
+                  "MjAeFw0xMzA4MDExMjAwMDBaFw0zODAxMTUxMjAwMDBaMGExCzAJBgNVBAYTAlVT\n"
+                  "MRUwEwYDVQQKEwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5j\n"
+                  "b20xIDAeBgNVBAMTF0RpZ2lDZXJ0IEdsb2JhbCBSb290IEcyMIIBIjANBgkqhkiG\n"
+                  "9w0BAQEFAAOCAQ8AMIIBCgKCAQEAuzfNNNx7a8myaJCtSnX/RrohCgiN9RlUyfuI\n"
+                  "2/Ou8jqJkTx65qsGGmvPrC3oXgkkRLpimn7Wo6h+4FR1IAWsULecYxpsMNzaHxmx\n"
+                  "1x7e/dfgy5SDN67sH0NO3Xss0r0upS/kqbitOtSZpLYl6ZtrAGCSYP9PIUkY92eQ\n"
+                  "q2EGnI/yuum06ZIya7XzV+hdG82MHauVBJVJ8zUtluNJbd134/tJS7SsVQepj5Wz\n"
+                  "tCO7TG1F8PapspUwtP1MVYwnSlcUfIKdzXOS0xZKBgyMUNGPHgm+F6HmIcr9g+UQ\n"
+                  "vIOlCsRnKPZzFBQ9RnbDhxSJITRNrw9FDKZJobq7nMWxM4MphQIDAQABo0IwQDAP\n"
+                  "BgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBhjAdBgNVHQ4EFgQUTiJUIBiV\n"
+                  "5uNu5g/6+rkS7QYXjzkwDQYJKoZIhvcNAQELBQADggEBAGBnKJRvDkhj6zHd6mcY\n"
+                  "1Yl9PMWLSn/pvtsrF9+wX3N3KjITOYFnQoQj8kVnNeyIv/iPsGEMNKSuIEyExtv4\n"
+                  "NeF22d+mQrvHRAiGfzZ0JFrabA0UWTW98kndth/Jsw1HKj2ZL7tcu7XUIOGZX1NG\n"
+                  "Fdtom/DzMNU+MeKNhJ7jitralj41E6Vf8PlwUHBHQRFXGU7Aj64GxJUTFy8bJZ91\n"
+                  "8rGOmaFvE7FBcf6IKshPECBV1/MUReXgRPTqh5Uykw7+U0b6LJ3/iyK5S9kJRaTe\n"
+                  "pLiaWN0bfVKfjllDiIGknibVb63dDcY3fe0Dkhvld1927jyNxF1WW6LZZm6zNTfl\n"
+                  "MrY=\n"
+                  "-----END CERTIFICATE-----\n";
+
+// Timer handles
+TimerHandle_t blinkTimer   = NULL;   //a timer for the period of the "blip" timer cycle.  Runs continuously
+TimerHandle_t blinkOnTimer = NULL;   //a timer for the duration of the trouble "blip" on the alarm output that occurs if trouble is true.
+                                     //...a one shot timer triggered by the end of the blinkTimer timer.
+TimerHandle_t silenceTimer = NULL;   //a one-shot timer triggered by silencing the alarm.
+
+// SilenceCallback function
+// Clears the silenceTimerFlag to LOW when the timer expires.  
+// The Silence function allows the user to silence the alarm for SILENCE_PERIOD milliseconds.  Typically set to 15 minutes.
+// This one-shot timer must be triggered when silenceVar1 is asserted.
+//
+void silenceCallback(TimerHandle_t xTimer) {
+  silenceTimerFlag = LOW; //This line clears the silenceTimerFlag when the timer expires. This flag is set by silence_task
+}
+
+//BliNK timer callback function:
+// blinkTimer and blinkOnTimer set up a periodic short "blip" of the alarm output if the TROUBLE condition is true
+// blinkCallback runs continuously and sets troubleBlip1Flag to HIGH when the timer expires, then starts the BlinkOnCallback timer.
+// blinkOnCallback runs once, and is triggered each time BlinkCallback timer expires.  This creates a periodic "blip"
+// BbinkOnCallback resets the toubleBlip Flag to LOW when the timer expires.
+//
+void blinkCallback(TimerHandle_t xTimer) {    //This function is called when the timer period expires.
+  if(troubleVar1){
+    troubleBlipFlag = HIGH;  //Serial.println(F("troubleBlipFlag = HIGH"));
+  };
+  xTimerStart(blinkOnTimer, 0); // Start blinkOnTimer when blinkTimer goes high.  This timer gives a "blip"
+}
+
+void blinkOnCallback(TimerHandle_t xTimer) {    //This function is called when the timer period expires.
+  troubleBlipFlag = LOW;   
+//Serial.println(F("troubleBlipFlag = LOW"));
+}
+//End of "blip" timer section.
+
+
+void dispatch_task( void *param){
+  //Dequeues messages from three input tracks (alarm, silence, trouble), applies the Operational Logic,
+  //then calls alarmOutputFunctions to handle outputs, or starts or resets timers as required.
+  //Any changes to alarm logic belong here and only here.  :-)
+
+  while(1){  // runs continuously under FreeRTOS
+    //
+    // Move inputs from queues to *Var1 variables
+    //
+    //if there is a message in the alarm queue, take it out of the alarm queue and assign value to alarmVar1
+    if(xQueueReceive(alarm_queue, (void *)&alarmVar1,0) == pdTRUE){
+    };
+    //if there is a message in the trouble queue, take it out of the trouble queue and assign value to troubleVar1
+    if(xQueueReceive(trouble_queue, (void *)&troubleVar1,0) == pdTRUE){
+    };
+    //if there is a message in the silence queue, take it out of the silence queue and assign value to silenceVar1
+    if(xQueueReceive(silence_queue, (void *)&silenceVar1,0) == pdTRUE){
+    };
+
+    //
+    // Operational Logic 
+    // Defines the logical relationship between inputs, timers, and outputs.  xVar1 variables are debounced before being used.
+    // Note that outputs are routed through troubleOutput wrapper functions
+    //
+
+    //Start silence timer if silence input is received
+    if(silenceVar1){
+      xTimerStart(silenceTimer, 0);
+      silenceTimerFlag = HIGH;
+    };
+
+    //if the alarm input stops, reset the alarm silence subsystem
+    if(!alarmVar1 && silenceTimerFlag){
+      xTimerStop(silenceTimer, 0);
+      silenceTimerFlag = LOW;
+    };
+
+    //if there is an alarm input and no silence input, assert the alarm output only  
+    if(alarmVar1 && !silenceTimerFlag){
+      alarmOutputFunction(HIGH, HIGH);
+      silenceOutputFunction(LOW, LOW);
+    };
+
+    //if there is an alarm input and a silence input, silence the alarm and set the silence output
+    if(alarmVar1 && silenceTimerFlag){
+      alarmOutputFunction(HIGH,LOW);
+      silenceOutputFunction(HIGH, HIGH);
+    };
+
+    //if there is no alarm input, reset the alarm output and the silence output    
+    if(!alarmVar1){
+      alarmOutputFunction(LOW, LOW);
+      silenceOutputFunction(LOW, LOW);
+    };
+
+    //if there is a trouble input, assert the trouble output and modulate the alarm output with the Blip signal
+    //while the alarm is not asserted.
+    //see blink and blinkOn callback functions
+    //
+    if(troubleVar1){
+      troubleOutputFunction(HIGH,HIGH);
+      if(!alarmVar1){ 
+        alarmOutputFunction(LOW,troubleBlipFlag);
+      }
+    };
+    
+    //if the trouble input is not asserted deassert the trouble output
+    if(!troubleVar1){
+    troubleOutputFunction(LOW, LOW);
+    }
+  }
+  vTaskDelay(pdMS_TO_TICKS(YIELD_TIME_MS));
+}
+
+//
+//Wrapper Functions for outputs.  Note the first variable is for setting queue values, the second variable is for physical output.
+//To be combined with array values at a later time.
+//
+// Also enqueues pushover messages
+//
+
+//
+//Wrapper Function for Alarm Output
+//
+
+bool alarmOutputFunction(bool outVal, bool writeVal){
+  //
+  //Enqueues alarm output state to pushOverQueue based on parametric input then writes to the physical pin.
+  //
+  digitalWrite(alarmOutput, writeVal);
+  if(outVal != alarmOutputState){
+    if(outVal){
+      char* msgCopy = strdup(a1);  //this is to ensure msgCopy is allocated from the heap
+      if(msgCopy == NULL){
+        Serial.print(F("error with message creation in AlarmOutputFunction"));
+        return(0);
+      };
+      emergencyFlag = HIGH;   //reset by the message_Receiver
+      xQueueSend(pushOverQueue, &msgCopy, portMAX_DELAY);   //transitioning to HIGH
+      Serial.print(F("Sender Added: ")); Serial.println(a1);  
+    } else { 
+      char* msgCopy = strdup(a0);
+      if(msgCopy == NULL){
+        Serial.print(F("error with message creation in AlarmOutputFunction"));
+        return(0);
+      };
+      xQueueSend(pushOverQueue, &msgCopy, portMAX_DELAY);   //transitioning to LOW
+      Serial.print(F("Sender Added: ")); Serial.println(a0);  
+    };
+    alarmOutputState = outVal;
+  }
+  return outVal;
+}
+
+//
+//Wrapper Function for Trouble Output
+//
+
+bool troubleOutputFunction(bool outVal, bool writeVal){
+  //
+  //Enqueues trouble output state to pushOverQueue based on parametric input then writes to the physical pin.
+  digitalWrite(troubleOutput, writeVal);
+  if(outVal != troubleOutputState){
+    if(outVal){
+      char* msgCopy = strdup(t1);  //this is to ensure msgCopy is allocated from the heap
+      if(msgCopy == NULL){
+        Serial.print(F("error with message creation in troubleOutputFunction"));
+        return(0);
+      };
+      xQueueSend(pushOverQueue, &msgCopy, portMAX_DELAY);   //transitioning to HIGH
+      Serial.print(F("Sender Added: ")); Serial.println(t1);  
+    } else { 
+      char* msgCopy = strdup(t0);
+      if(msgCopy == NULL){
+        Serial.print(F("error with message creation in troubleOutputFunction"));
+        return(0);
+      };
+      xQueueSend(pushOverQueue, &msgCopy, portMAX_DELAY);   //transitioning to LOW
+      Serial.print(F("Sender Added: ")); Serial.println(t0);  
+    };
+    troubleOutputState = outVal;
+  }
+  return outVal;
+}
+
+//
+//Wrapper Function for Silence Output
+//
+
+bool silenceOutputFunction(bool outVal, bool writeVal){
+  //
+  //Enqueues silence output state to pushOverQueue based on parametric input then writes to the physical pin.
+  digitalWrite(silenceOutput, writeVal);
+  if(outVal != silenceOutputState){
+    if(outVal){
+      char* msgCopy = strdup(s1);  //this is to ensure msgCopy is allocated from the heap
+      if(msgCopy == NULL){
+        Serial.print(F("error with message creation in silenceOutputFunction"));
+        return(0);
+      };
+      xQueueSend(pushOverQueue, &msgCopy, portMAX_DELAY);   //transitioning to HIGH
+      Serial.print(F("Sender Added: ")); Serial.println(s1);  
+    } else { 
+      char* msgCopy = strdup(s0);
+      if(msgCopy == NULL){
+        Serial.print(F("error with message creation in silenceOutputFunction"));
+        return(0);
+      };
+      xQueueSend(pushOverQueue, &msgCopy, portMAX_DELAY);   //transitioning to LOW
+      Serial.print(F("Sender Added: ")); Serial.println(s0);  
+    };
+    silenceOutputState = outVal;
+  }
+  return outVal;
+}
+
+//
+//  Queues the system initialization message to pushOverQueue
+//
+
+void startupOutputFunction(){
+  //
+  //Enqueues startup message to pushOverQueue 
+  char* msgCopy = strdup(m0);  //this is to ensure msgCopy is allocated from the heap
+  if(msgCopy == NULL){
+    Serial.println(F("error with message creation in startupOutputFunction"));
+  };
+  xQueueSend(pushOverQueue, &msgCopy, portMAX_DELAY);
+}
+
+
+
+//
+// The alarm, silence, and trouble tasks debounce the inputs and enqueues values their respective queues.
+//
+
+
+//Enqueues messages to alarm queue
+void alarm_task( void *param){
+  bool last_state = 0;
+  bool stable_state = 0;
+  TickType_t last_change_time = 0;
+  while(1){
+    bool current_state = digitalRead(alarmInput);
+    if(current_state != last_state){
+      last_change_time = xTaskGetTickCount();
+      last_state = current_state;
+    }
+    // If the state has been stable for long enough, accept it
+    if ((xTaskGetTickCount() - last_change_time) >= pdMS_TO_TICKS(DEBOUNCE_TIME_MS)) {
+      if (current_state != stable_state) {
+        stable_state = current_state;
+        if(xQueueSend(alarm_queue, (void *)&stable_state, 3) == pdTRUE ){
+          Serial.print(F("Alarm value added to queue: ")); Serial.println(stable_state);    
+        } else { 
+          Serial.println(F("                              Alarm Queue is full, dropping message"));
+          //free(stable_state);  //free the memory
+        }
+      }
+    };
+    vTaskDelay(pdMS_TO_TICKS(YIELD_TIME_MS));
+  }
+}
+
+//Enqueues messages to trouble queue
+void trouble_task( void *param){
+  bool last_state = 0;
+  bool stable_state = 0;
+  TickType_t last_change_time = 0;
+  while(1){
+    bool current_state = digitalRead(troubleInput);
+    if(current_state != last_state){
+      last_change_time = xTaskGetTickCount();
+      last_state = current_state;
+    }
+    // If the state has been stable for long enough, accept it
+    if ((xTaskGetTickCount() - last_change_time) >= pdMS_TO_TICKS(DEBOUNCE_TIME_MS)) {
+      if (current_state != stable_state) {
+        stable_state = current_state;
+        if(xQueueSend(trouble_queue, (void *)&stable_state, 3) == pdTRUE ){
+          Serial.print(F("Trouble value added to queue  "));Serial.println(stable_state);    
+        } else { 
+          Serial.println(F("                              Trouble Queue is full, dropping message"));
+          //free(stable_state);  //free the memory
+        }
+      }
+    };
+    vTaskDelay(pdMS_TO_TICKS(YIELD_TIME_MS));
+  }
+}
+
+//Enqueues messages to silence queue
+void silence_task( void *param){   //remember silence input is asserted low.
+  bool last_state = 0;
+  bool stable_state = 0;
+  TickType_t last_change_time = 0;
+  while(1){
+    bool current_state = !digitalRead(silenceInput);   //Note the bang(!). Silence is asserted low.
+    if(current_state != last_state){
+      last_change_time = xTaskGetTickCount();
+      last_state = current_state;
+    }
+    // If the state has been stable for long enough, accept it
+    if ((xTaskGetTickCount() - last_change_time) >= pdMS_TO_TICKS(DEBOUNCE_TIME_MS)) {
+      if (current_state != stable_state) {
+        stable_state = current_state;
+        if(xQueueSend(silence_queue, (void *)&stable_state, 3) == pdTRUE ){
+          Serial.print(F("Silence value added to queue: "));Serial.println(stable_state);    
+        } else { 
+          Serial.println(F("                              Silence Queue is full, dropping message"));
+          //free(stable_state);  //free the memory
+        }
+      }
+    };
+    vTaskDelay(pdMS_TO_TICKS(YIELD_TIME_MS));
+  }
+}
+
+//dequeues from message queue
+void messageReceiver_task(void *pvParameters) {
+  char* receivedMessage;
+  while(1) {
+    // Removes a message from the pushOver queue.
+    // The queue copies the stored address into our local pointer variable.
+    if (xQueueReceive(pushOverQueue, &receivedMessage, portMAX_DELAY) == pdPASS) {
+      Serial.print(F("Receiver cleared following message: ")); Serial.println(receivedMessage);
+      
+      // Create a dedicated task for the pushover call so that we are not blocking...
+      xTaskCreatePinnedToCore(
+        pushOver_task,
+        "pushOverSend",
+        6144,
+        (void*) receivedMessage,
+        1,
+        NULL,
+        1
+      );
+
+    } else {
+      Serial.println("Receiver: pushOverQueue is empty.");
+    }
+    vTaskDelay(pdMS_TO_TICKS(YIELD_TIME_MS));
+  };
+}
+
+// =============================================================================
+// TASK: Connectivity Heartbeat
+// Blinks inServiceOutput to indicate no WiFi connection available.
+// =============================================================================
+
+void heartbeat_task(void* pvParam) {
+  for (;;){  
+    if(WiFi.status() != WL_CONNECTED){
+        digitalWrite(inServiceOutput, HIGH);
+        vTaskDelay(pdMS_TO_TICKS(HEARTBEAT_ON_MS));
+        digitalWrite(inServiceOutput, LOW);
+        vTaskDelay(pdMS_TO_TICKS(HEARTBEAT_OFF_MS));
+      } else {
+      digitalWrite(inServiceOutput, HIGH);
+      };
+  vTaskDelay(pdMS_TO_TICKS(YIELD_TIME_MS));  
+  }
+}
+
+
+
+
+bool wifiConnect(){
+  uint8_t wifiCounter = 0;
+  //Connect to Wifi   
+  if(WiFi.status() != WL_CONNECTED){
+    WiFi.mode(WIFI_STA);
+    WiFi.begin(ssid, password);
+    //loop here while waiting for WiFi connection
+    while (WiFi.status() != WL_CONNECTED) {
+      //printWiFiStatus(WiFi.status());
+      Serial.print(".");
+      vTaskDelay(WIFI_TICK_DELAY / portTICK_PERIOD_MS); //Delay between attempts
+      //Note: vTaskDelay is valid within calls made in setup, according to docs.  delay() actually calls vTAskDelay() in ESP32 Core library
+      if(wifiCounter++ > WIFI_MAX_ATTEMPTS){
+        Serial.println(); Serial.println(F("::                 WiFi connect failed "));
+        return false;  
+      }
+    }
+  }  
+  Serial.println(F("::      WiFi connected "));
+  Serial.print(F("IP address: "));
+  Serial.println(WiFi.localIP());
+  Serial.print(F("SSID: "));
+  Serial.println(ssid);
+  return true;
+}
+
+
+void setup() {
+ Serial.begin(115200);
+  Serial.flush();
+  vTaskDelay(pdMS_TO_TICKS(2000));  // Wait for two seconds for the serial port connection to be made.
+  Serial.println(F("           Garage Smoke Detector Relay Controller -- (Prod 6) -- Version: September 22 2026 *****"));
+  Serial.println(F("Entering setup function...."));
+  Serial.print(" char string: "); Serial.println(a1);
+
+  pinMode(troubleInput, INPUT);    //Asserted HIGH   
+  pinMode(alarmInput,   INPUT);    //Asserted HIGH
+  pinMode(silenceInput, INPUT);    //Asserted LOW   
+
+  pinMode(troubleOutput,   OUTPUT);    //Asserted HIGH           
+  pinMode(alarmOutput,     OUTPUT);    //Asserted HIGH           
+  pinMode(silenceOutput,   OUTPUT);    //Asserted HIGH           
+  pinMode(inServiceOutput, OUTPUT);    //Asserted HIGH           
+  Serial.println(F("PinModes configured."));
+
+   
+  if(wifiConnect()){
+    Serial.println(F("WiFi Connection established...."));
+  } else {
+    Serial.println(F("WiFi Connection failed, program execution continues...."));
+    //Program execution must continue regardless of WiFi and Pushover status
+  };
+  
+  // Create a queue for pushOver messages (10 items, each uint16_t)
+  pushOverQueue = xQueueCreate(pushOverQueue_len, sizeof(char*));   
+  if (pushOverQueue == NULL) {
+    Serial.println("Failed to create pushover queue, program execution continues....");
+    //while(1){
+    //  delay(500);
+    //};
+    //  Execution continues, as code must run regardless of WiFi and Pushover status
+  }; 
+  
+  //Create alarm queue
+  alarm_queue = xQueueCreate(alarm_queue_len, sizeof(bool));
+   if (alarm_queue == NULL) {
+    Serial.println("Failed to create alarm_queue, program execution halted....");
+    while(1){
+      delay(500);
+      //do something here
+    }
+  } else {
+    Serial.println(F("alarm_queue configured."));
+  };
+
+
+  //Create Trouble queue
+  trouble_queue = xQueueCreate(trouble_queue_len, sizeof(bool));
+  if (trouble_queue == NULL) {
+    Serial.println("Failed to create trouble_queue, program execution halted....");
+    while(1){
+      delay(500);
+      //do something here
+    }
+  } else {
+    Serial.println(F("trouble_queue configured."));
+  };
+
+  //Create Silence queue
+  silence_queue = xQueueCreate(silence_queue_len, sizeof(bool));
+ if (silence_queue == NULL) {
+    Serial.println("Failed to create silence_queue, program execution halted....");
+    while(1){
+      delay(500);
+      //do something here
+    }
+  } else {
+    Serial.println(F("silence_queue configured."));
+  };
+
+  //Make functions operate independently within RTOS environment.  Cool!
+  //
+  xTaskCreatePinnedToCore(trouble_task,         "Trouble Task",         2048, NULL, 1, NULL, 1);
+  xTaskCreatePinnedToCore(silence_task,         "Silence Task",         2048, NULL, 1, NULL, 1);
+  xTaskCreatePinnedToCore(alarm_task,           "Alarm Task",           2048, NULL, 1, NULL, 1);
+  xTaskCreatePinnedToCore(dispatch_task,        "dispatch Task",        2048, NULL, 1, NULL, 1);
+  xTaskCreatePinnedToCore(messageReceiver_task, "messageReceiver Task", 4096, NULL, 1, NULL, 1);
+  xTaskCreatePinnedToCore(heartbeat_task,       "Heartbeat",            2048, NULL, 1, NULL, 1);
+  
+  //pushOver_task is called directly by messageReceiver_task, and so not created as a task. 
+  //xTaskCreatePinnedToCore(pushOver_task,        "Push Over",            4096, (void*) NULL, 1, NULL, 1); 
+   
+  //Blink and BlinkOn timers create a "blip" on the alarm output to indicate TROUBLE condition
+  blinkTimer = xTimerCreate(
+                          "BlinkTimer",                   // Timer name
+                          C1PERIOD / portTICK_PERIOD_MS,  // "off" period
+                          pdTRUE,                         // Auto-reload (periodic timer)
+                          NULL,                           // Timer ID
+                          blinkCallback);                   // Callback function
+  
+  Serial.println(F("BlinkTimer timer configured."));
+  if (blinkTimer == NULL) {
+    Serial.println("Failed to create timer blinkTimer!");
+  };
+  
+  blinkOnTimer = xTimerCreate(
+                        "BlinkOnTimer",                   // Timer name
+                        C1BLIP / portTICK_PERIOD_MS,      // "on" period
+                        pdFALSE,                         // One-shot
+                        NULL,                           // Timer ID
+                        blinkOnCallback                   // Callback function
+                        );
+  
+  Serial.println(F("BlinkOnTimer timer configured."));
+  if (blinkOnTimer == NULL) {
+    Serial.println("Failed to create timer blinkOnTimer!");
+  };
+
+  //Silence Timer.  Timer starts when SILENCE condition initated by silence button read.
+  silenceTimer = xTimerCreate(
+                        "silenceTimer",                   // Timer name
+                        SILENCE_PERIOD / portTICK_PERIOD_MS,    // should be about 15 minutes in production version
+                        pdFALSE,                          // No Auto-reload (one-shot timer)
+                        NULL,                             // Timer ID
+                        silenceCallback                    // Callback function
+                        );
+    Serial.println(F("Silence timer configured."));
+  if (silenceTimer == NULL) {
+    Serial.println("Failed to create timer Silence Timer!");
+  };
+    
+  xTimerStart(blinkTimer, 0); // Start blink timer immediately. This creates the "blip" stream for the trouble output.  Runs continuously
+  Serial.println(F("BlinkTimer timer started."));
+
+  digitalWrite(inServiceOutput, HIGH);  //In Service LED
+
+  startupOutputFunction();
+
+  Serial.println("                              ....setup function completed");
+}
+
+void loop() {
+  // Nothing happening here.  Each function has its own loop, all controlled by FreeRTOS
+  // Do not add anything to this function.
+};
+
+//This function is based on the PushOver System code example.
+//Called from messageReceiver_task
+void pushOver_task(void *pvParameters){
+  char* message = (char*) pvParameters;
+  if(alarmVar1){
+    sendPushoverEmergency(message);
+    emergencyFlag = LOW;    //This is set by the alarm output function
+  } else { 
+    sendPushoverAlert(message);
+  }
+  free(message);   //This frees the memory allocated by strdup()
+  Serial.print("Free Heap: "); Serial.println(ESP.getFreeHeap());
+  vTaskDelete(NULL);  //kills this task after freeing the memory allocation from the heap.
+}
+
+
+
+void sendPushoverAlert(const char* message){
+  if (WiFi.status() == WL_CONNECTED) {
+    // Create a JSON object with notification details
+    // Check the API parameters: https://pushover.net/api
+    JsonDocument notification; 
+    notification["token"] = apiToken; //required
+    notification["user"] = userToken; //required
+    notification["message"] = String(message); //required
+    //notification["message"] = "testMessage"; //required
+    notification["title"] = "1131 Studley Garage Smoke Alarm System"; //optional
+    //notification["url"] = ""; //optional
+    //notification["url_title"] = ""; //optional
+    //notification["html"] = ""; //optional
+    //notification["priority"] = ""; //optional
+    notification["sound"] = "cosmic"; //optional
+    //notification["timestamp"] = ""; //optional
+
+    // Serialize the JSON object to a string
+    String jsonStringNotification;
+    serializeJson(notification, jsonStringNotification);
+
+    // Create a WiFiClientSecure object
+    WiFiClientSecure client;
+    // Set the certificate
+    client.setCACert(PUSHOVER_ROOT_CA);
+
+    // Create an HTTPClient object
+    HTTPClient https;
+
+    // Specify the target URL
+    https.begin(client, pushoverApiEndpoint);
+
+    // Add headers
+    https.addHeader("Content-Type", "application/json");
+
+    // Send the POST request with the JSON data
+    int httpResponseCode = https.POST(jsonStringNotification);
+
+    // Check the response
+    if (httpResponseCode > 0) {
+      Serial.printf("HTTP response code: %d\n", httpResponseCode);
+      String response = https.getString();
+      Serial.println("Response:");
+      Serial.println(response);
+    } else {
+      Serial.printf("HTTP response code: %d\n", httpResponseCode);
+    };
+    // Close the connection
+    https.end();
+    } else{
+    Serial.println(F("PushOver Notification Failed: No WiFi..."));
+  };
+};
+
+
+void sendPushoverEmergency(const char* message){
+  if (WiFi.status() == WL_CONNECTED) {
+    // Create a JSON object with notification details
+    // Check the API parameters: https://pushover.net/api
+    
+    JsonDocument notification; 
+    notification["token"] = apiToken; //required
+    notification["user"] = userToken; //required
+    notification["message"] = String(message); //This is the message associated with each type of notification: arlam, trouble, silence
+    notification["title"] = "1131 Studley Garage Smoke Alarm System"; //optional
+    //notification["url"] = ""; //optional
+    //notification["url_title"] = ""; //optional
+    //notification["html"] = ""; //optional
+    notification["priority"] = "2"; //priority 2 is highesst priority
+    notification["expire"] = "900"; //stop after 15 minutes
+    notification["retry"] = "30"; //retry every 30 seconds
+    notification["sound"] = "cosmic"; //optional
+    //notification["timestamp"] = ""; //optional
+
+    // Serialize the JSON object to a string
+    String jsonStringNotification;
+    serializeJson(notification, jsonStringNotification);
+
+    // Create a WiFiClientSecure object
+    WiFiClientSecure client;
+    // Set the certificate
+    client.setCACert(PUSHOVER_ROOT_CA);
+
+    // Create an HTTPClient object
+    HTTPClient https;
+
+    // Specify the target URL
+    https.begin(client, pushoverApiEndpoint);
+
+    // Add headers
+    https.addHeader("Content-Type", "application/json");
+
+    // Send the POST request with the JSON data
+    int httpResponseCode = https.POST(jsonStringNotification);
+
+    // Check the response
+    if (httpResponseCode > 0) {
+      Serial.printf("HTTP response code: %d\n", httpResponseCode);
+      String response = https.getString();
+      Serial.println("Response:");
+      Serial.println(response);
+    } else {
+      Serial.printf("HTTP response code: %d\n", httpResponseCode);
+    };
+    // Close the connection
+    https.end();
+    } else{
+    Serial.println(F("PushOver Notification Failed: No WiFi..."));
+  };
+};
+
